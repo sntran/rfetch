@@ -364,8 +364,20 @@ async function send(
   if (
     response.status >= 300 && response.status < 400 && response.status !== 304
   ) {
-    await response.body?.cancel();
-    throw new S3Error("The S3 service sent a redirect, not an answer", 502);
+    // The error of S3, for example PermanentRedirect for a bucket in a
+    // different region.
+    let code = "";
+    try {
+      code = textOf(parseXML(await response.text()), "Code");
+    } catch {
+      // A redirect with no XML.
+    }
+    throw new S3Error(
+      code
+        ? `The S3 service sent a redirect: ${code}`
+        : "The S3 service sent a redirect, not an answer",
+      502,
+    );
   }
   return response;
 }

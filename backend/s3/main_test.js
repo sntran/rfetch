@@ -219,6 +219,12 @@ test("gives 502 for a redirect or an answer that is not XML", async () => {
       return new Response(html, { headers: { "Content-Type": "text/html" } });
     }
     if (pathname === "/html") return new Response(html);
+    if (pathname === "/region") {
+      return new Response(
+        "<Error><Code>PermanentRedirect</Code></Error>",
+        { status: 301 },
+      );
+    }
     return new Response(null, {
       status: 307,
       headers: { Location: new URL("/page", request.url).href },
@@ -234,6 +240,7 @@ test("gives 502 for a redirect or an answer that is not XML", async () => {
       ["bucket/", "The S3 service sent a redirect, not an answer"],
       ["bucket/a.txt", "The S3 service sent a redirect, not an answer"],
       ["html/", "The answer of the S3 service is not XML"],
+      ["region/", "The S3 service sent a redirect: PermanentRedirect"],
     ]
   ) {
     const response = await fs.get(path);
