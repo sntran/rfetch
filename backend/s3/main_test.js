@@ -186,6 +186,69 @@ test("puts the markers of the parent folders, as rclone", async () => {
   assert.deepEqual(log, ["PUT /bucket/h/i.txt"]);
 });
 
+test("gives 401 for the list of the buckets with no credentials", async () => {
+  let requests = 0;
+  const server = await listen(() => {
+    requests++;
+    return new Response("<ListAllMyBucketsResult/>");
+  });
+  after(() => server.close());
+
+  for (const method of ["GET", "HEAD"]) {
+    const response = await remote(s3, { params: { endpoint: `${server.url}` } })
+      .send("", { method });
+    assert.equal(response.status, 401, method);
+    if (method === "GET") {
+      assert.equal(
+        await response.text(),
+        "A list of buckets needs access_key_id and secret_access_key",
+      );
+    }
+  }
+  // The backend sends no request with no credentials.
+  assert.equal(requests, 0);
+});
+
+test("gives 502 for a redirect or an answer that is not XML", async () => {
+  // As Amazon S3 for a list with no signature: a redirect to an HTML page.
+  const html =
+    '<html><head><meta charset="utf-8"><script>x()</script></head></html>';
+  const server = await listen((request) => {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/page") {
+      return new Response(html, { headers: { "Content-Type": "text/html" } });
+    }
+    if (pathname === "/html") return new Response(html);
+    if (pathname === "/region") {
+      return new Response(
+        "<Error><Code>PermanentRedirect</Code></Error>",
+        { status: 301 },
+      );
+    }
+    return new Response(null, {
+      status: 307,
+      headers: { Location: new URL("/page", request.url).href },
+    });
+  });
+  after(() => server.close());
+
+  const params = { ...KEYS, endpoint: `${server.url}` };
+  const fs = remote(s3, { params });
+  for (
+    const [path, text] of [
+      ["", "The S3 service sent a redirect, not an answer"],
+      ["bucket/", "The S3 service sent a redirect, not an answer"],
+      ["bucket/a.txt", "The S3 service sent a redirect, not an answer"],
+      ["html/", "The answer of the S3 service is not XML"],
+      ["region/", "The S3 service sent a redirect: PermanentRedirect"],
+    ]
+  ) {
+    const response = await fs.get(path);
+    assert.equal(response.status, 502, path);
+    assert.equal(await response.text(), text, path);
+  }
+});
+
 // A run on a real service, for example Cloudflare R2, when S3_TEST_ENDPOINT
 // and S3_TEST_BUCKET are set. The credentials are in RFETCH_S3_ACCESS_KEY_ID
 // and RFETCH_S3_SECRET_ACCESS_KEY, or in the variables of rclone with the

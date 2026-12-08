@@ -12,7 +12,9 @@
  *
  * - `access_key_id`, `secret_access_key` and `session_token`: the
  *   credentials. With no credentials, the requests have no signature. These
- *   options are not in the links of a list, because they are secret.
+ *   options are not in the links of a list, because they are secret. The
+ *   list of the buckets needs the credentials: with no credentials, `/` gives
+ *   401, and the backend sends no request.
  * - `region`: `us-east-1` by default. For Cloudflare R2, `auto`.
  * - `endpoint`: the URL of the service, by default the URL of Amazon S3 for
  *   the region.
@@ -344,16 +346,54 @@ async function send(
   // compress a text file for a client that accepts gzip.
   signed.set("Accept-Encoding", "identity");
 
+  // An answer of the S3 API is not a redirect: Amazon S3 sends a request
+  // with no signature for the list of the buckets to its HTML page.
   /** @type {RequestInit} */
-  const init = { method, headers: signed };
+  const init = { method, headers: signed, redirect: "manual" };
   if (body !== null) {
     init.body = body;
     if (body instanceof ReadableStream) init.duplex = "half";
   }
+  let response;
   try {
-    return await fetch(url, init);
+    response = await fetch(url, init);
   } catch {
     throw new S3Error("The S3 service did not answer", 502);
+  }
+  // 304 is not a redirect: it is the answer to a condition.
+  if (
+    response.status >= 300 && response.status < 400 && response.status !== 304
+  ) {
+    // The error of S3, for example PermanentRedirect for a bucket in a
+    // different region.
+    let code = "";
+    try {
+      code = textOf(parseXML(await response.text()), "Code");
+    } catch {
+      // A redirect with no XML.
+    }
+    throw new S3Error(
+      code
+        ? `The S3 service sent a redirect: ${code}`
+        : "The S3 service sent a redirect, not an answer",
+      502,
+    );
+  }
+  return response;
+}
+
+/**
+ * Reads the XML of an answer of S3.
+ * @param {Response | string} answer The answer, or its text.
+ * @returns {Promise<import("@rfetch/lib/xml").XMLElement>}
+ * @throws {S3Error} With 502 when the answer is not XML.
+ */
+async function xmlOf(answer) {
+  const text = typeof answer === "string" ? answer : await answer.text();
+  try {
+    return parseXML(text);
+  } catch {
+    throw new S3Error("The answer of the S3 service is not XML", 502);
   }
 }
 
@@ -542,6 +582,12 @@ function fileHeaders(response, key) {
  * @returns {Promise<Response>}
  */
 async function getFolder(config, bucket, prefix, method, query) {
+  if (bucket === "" && !config.credentials) {
+    throw new S3Error(
+      "A list of buckets needs access_key_id and secret_access_key",
+      401,
+    );
+  }
   const entries = bucket === ""
     ? await listBuckets(config)
     : await listFolder(config, bucket, prefix);
@@ -558,7 +604,7 @@ async function getFolder(config, bucket, prefix, method, query) {
  */
 async function listBuckets(config) {
   const response = await check(await send(config, "GET", "", ""));
-  const root = parseXML(await response.text());
+  const root = await xmlOf(response);
   return childrenOf(childrenOf(root, "Buckets")[0], "Bucket").map((bucket) => ({
     Name: textOf(bucket, "Name"),
     IsDir: true,
@@ -596,7 +642,7 @@ async function listFolder(config, bucket, prefix) {
       await response.body?.cancel();
       return null;
     }
-    const root = parseXML(await (await check(response)).text());
+    const root = await xmlOf(await check(response));
     const encoded = textOf(root, "EncodingType") === "url";
 
     for (const common of childrenOf(root, "CommonPrefixes")) {
@@ -751,7 +797,7 @@ async function putFile(config, bucket, key, request, modTime) {
       headers,
     }),
   );
-  const uploadId = textOf(parseXML(await create.text()), "UploadId");
+  const uploadId = textOf(await xmlOf(create), "UploadId");
   const upload = { uploadId };
   try {
     /** @type {string[]} */
@@ -790,7 +836,7 @@ async function putFile(config, bucket, key, request, modTime) {
       }),
     );
     // S3 can give an error in an answer 200.
-    const result = parseXML(await complete.text());
+    const result = await xmlOf(complete);
     if (result.name === "Error") {
       throw new S3Error(textOf(result, "Code"), 502);
     }
@@ -849,7 +895,7 @@ async function copyFile(config, source, target, modTime) {
   // S3 can give an error in an answer 200.
   const text = await response.text();
   if (/<Error>/.test(text)) {
-    throw new S3Error(textOf(parseXML(text), "Code"), 502);
+    throw new S3Error(textOf(await xmlOf(text), "Code"), 502);
   }
 }
 
@@ -890,7 +936,7 @@ async function deleteFolder(config, bucket, prefix) {
     if (token) query["continuation-token"] = token;
     const response = await send(config, "GET", bucket, "", { query });
     if (response.status === 404) throw new S3Error("Not Found", 404);
-    const root = parseXML(await (await check(response)).text());
+    const root = await xmlOf(await check(response));
     const encoded = textOf(root, "EncodingType") === "url";
     const keys = childrenOf(root, "Contents")
       .map((object) => nameOf(textOf(object, "Key"), encoded))
@@ -951,7 +997,7 @@ async function deleteObjects(config, bucket, keys) {
       payload: sha256(xml),
     }),
   );
-  const result = parseXML(await response.text());
+  const result = await xmlOf(response);
   const error = childrenOf(result, "Error")[0];
   if (error) {
     throw new S3Error(`DeleteObjects: ${textOf(error, "Code")}`, 502);
